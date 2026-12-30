@@ -4,95 +4,135 @@
 # Safe, non-root, fully reversible optimization for JioOS 2.0 / Android TV 11
 # ==============================================================================
 
-set -eo pipefail
+set -euo pipefail
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m' # No Color
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
-# Default values
-DEFAULT_IP="192.168.31.49"
-PORT="5555"
+CLI_IP=""
+CLI_ACTION=""
+AUTO_YES=0
 
-check_adb() {
-    if ! command -v adb &> /dev/null; then
-        echo -e "${RED}[ERROR] 'adb' is not installed or not in your PATH.${NC}"
-        echo -e "On macOS: brew install --cask android-platform-tools"
-        echo -e "On Linux: sudo apt install adb"
-        echo -e "On Windows: winget install Google.PlatformTools"
-        exit 1
-    fi
+usage() {
+    cat <<'EOF'
+Usage: ./clean.sh [OPTIONS]
+
+Safe, non-root debloat and optimization toolkit for Jio AirFiber STB (JMSC200A).
+
+Options:
+  -i, --ip <IP>        Jio STB IP address (default: 192.168.31.49 or prompt)
+  -p, --port <PORT>    ADB TCP port (default: 5555)
+  -a, --action <1-7>   Run a single menu action non-interactively and exit
+  -n, --dry-run        Print adb/curl commands without executing them
+  -y, --yes            Auto-confirm restore action without prompting
+  -h, --help           Show this help message
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -i|--ip)
+                [ "$#" -ge 2 ] || { echo -e "${RED}[ERROR] Missing value for $1${NC}" >&2; exit 2; }
+                CLI_IP="$2"
+                shift 2
+                ;;
+            -p|--port)
+                [ "$#" -ge 2 ] || { echo -e "${RED}[ERROR] Missing value for $1${NC}" >&2; exit 2; }
+                PORT="$2"
+                shift 2
+                ;;
+            -a|--action)
+                [ "$#" -ge 2 ] || { echo -e "${RED}[ERROR] Missing value for $1${NC}" >&2; exit 2; }
+                CLI_ACTION="$2"
+                shift 2
+                ;;
+            -n|--dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -y|--yes)
+                AUTO_YES=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo -e "${RED}[ERROR] Unknown argument: $1${NC}" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+    done
 }
 
 connect_stb() {
-    read -rp "Enter Jio STB IP Address [$DEFAULT_IP]: " STB_IP
-    STB_IP="${STB_IP:-$DEFAULT_IP}"
-    TARGET="$STB_IP:$PORT"
-
-    echo -e "${CYAN}[*] Connecting to $TARGET...${NC}"
-    adb connect "$TARGET"
-
-    # Verify connection status
-    STATUS=$(adb devices | grep "$TARGET" | awk '{print $2}')
-    if [ "$STATUS" = "device" ]; then
-        echo -e "${GREEN}[✓] Successfully connected and authorized on $TARGET!${NC}"
-    elif [ "$STATUS" = "unauthorized" ]; then
-        echo -e "${YELLOW}[!] Device connected but UNAUTHORIZED.${NC}"
-        echo -e "Please look at your TV screen and select 'Allow USB Debugging' with your remote."
-        read -rp "Press Enter once allowed..."
-        connect_stb
-    else
-        echo -e "${RED}[ERROR] Connection failed or port 5555 refused on $TARGET.${NC}"
-        echo -e "Ensure the STB is powered on and connected to the same Wi-Fi network."
-        exit 1
+    local stb_ip="${CLI_IP:-${STB_IP:-}}"
+    local interactive=0
+    if [ -z "$stb_ip" ]; then
+        read -rp "Enter Jio STB IP Address [${DEFAULT_IP}]: " stb_ip
+        stb_ip="${stb_ip:-$DEFAULT_IP}"
+        interactive=1
     fi
+    connect_target "$stb_ip" "$PORT" "$interactive"
+}
+
+disable_packages() {
+    local pkg
+    for pkg in "$@"; do
+        echo -n "Disabling ${pkg}... "
+        if run_adb_quiet -s "$TARGET" shell pm disable-user --user 0 "$pkg"; then
+            echo -e "${GREEN}Done${NC}"
+        else
+            echo -e "${YELLOW}Skipped/Already disabled${NC}"
+        fi
+    done
 }
 
 debloat_ads() {
     echo -e "\n${BLUE}=== Step 1: Disabling Home-Screen Ad & Recommendation Services ===${NC}"
-    AD_PACKAGES=(
-        "com.jio.stbadservice"
-        "com.jio.bioscopecontentservice"
-        "com.jio.screensaver"
-        "com.jio.stbwidget"
-    )
-    for pkg in "${AD_PACKAGES[@]}"; do
-        echo -n "Disabling $pkg... "
-        adb -s "$TARGET" shell pm disable-user --user 0 "$pkg" 2>&1 > /dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Skipped/Already disabled${NC}"
-    done
+    disable_packages "${AD_PACKAGES[@]}"
 }
 
 debloat_telemetry() {
     echo -e "\n${BLUE}=== Step 2: Disabling Background Telemetry & Logging Probes ===${NC}"
-    TELEMETRY_PACKAGES=(
-        "com.jio.systemstats"
-        "com.rjil.podlogservice"
-        "com.inn.nvengineer"
-        "com.rma.netpulsetv"
-    )
-    for pkg in "${TELEMETRY_PACKAGES[@]}"; do
-        echo -n "Disabling $pkg... "
-        adb -s "$TARGET" shell pm disable-user --user 0 "$pkg" 2>&1 > /dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Skipped/Already disabled${NC}"
-    done
+    disable_packages "${TELEMETRY_PACKAGES[@]}"
 }
 
 enable_adguard_dns() {
     echo -e "\n${BLUE}=== Step 3: Enabling AdGuard Private DNS (DoT) ===${NC}"
     echo -e "${CYAN}This blocks ad-trackers and suppresses on-demand JioHotstar ads.${NC}"
-    adb -s "$TARGET" shell settings put global private_dns_specifier dns.adguard-dns.com
-    adb -s "$TARGET" shell settings put global private_dns_mode hostname
+    run_adb -s "$TARGET" shell settings put global private_dns_specifier dns.adguard-dns.com
+    run_adb -s "$TARGET" shell settings put global private_dns_mode hostname
     echo -e "${GREEN}[✓] Private DNS configured to dns.adguard-dns.com over TLS (port 853).${NC}"
 }
 
 apply_speed_tweak() {
     echo -e "\n${BLUE}=== Step 4: Applying Animation Speed Tweak (2x Snappier UI) ===${NC}"
-    adb -s "$TARGET" shell settings put global window_animation_scale 0.5
-    adb -s "$TARGET" shell settings put global transition_animation_scale 0.5
-    adb -s "$TARGET" shell settings put global animator_duration_scale 0.5
+    run_adb -s "$TARGET" shell settings put global window_animation_scale 0.5
+    run_adb -s "$TARGET" shell settings put global transition_animation_scale 0.5
+    run_adb -s "$TARGET" shell settings put global animator_duration_scale 0.5
     echo -e "${GREEN}[✓] Animation scales set to 0.5x.${NC}"
+}
+
+download_and_install_apk() {
+    local label="$1"
+    local filename="$2"
+    local url="$3"
+    local dl_dir="$4"
+    local dest="${dl_dir}/${filename}"
+
+    echo -e "${CYAN}Downloading ${label}...${NC}"
+    if [ "${DRY_RUN}" = "1" ]; then
+        printf '[DRY-RUN] curl -fsSL -o %q %q\n' "$dest" "$url"
+    else
+        curl -fsSL -o "$dest" "$url"
+    fi
+    run_adb -s "$TARGET" install -r "$dest"
+    echo -e "${GREEN}[✓] ${label} installed successfully!${NC}"
 }
 
 install_apps() {
@@ -105,121 +145,79 @@ install_apps() {
     echo "6) BitChord TV (Hi-res audio player with Apple Music UI)"
     echo "7) Install All of the Above"
     echo "0) Skip App Installation"
-    read -rp "Select an option [0-7]: " APP_CHOICE
+    local app_choice
+    read -rp "Select an option [0-7]: " app_choice
 
-    DL_DIR="/tmp/jiostb_downloads"
-    mkdir -p "$DL_DIR"
-
-    install_stremio() {
-        echo -e "${CYAN}Downloading Stremio Android TV (armeabi-v7a)...${NC}"
-        curl -L -o "$DL_DIR/stremio.apk" "https://dl.strem.io/android/v1.10.4-androidTV/com.stremio.one-1.10.4-31048580-armeabi-v7a.apk"
-        adb -s "$TARGET" install -r "$DL_DIR/stremio.apk"
-        echo -e "${GREEN}[✓] Stremio installed successfully!${NC}"
+    local dl_dir
+    dl_dir="$(mktemp -d "${TMPDIR:-/tmp}/jiostb_downloads.XXXXXX")"
+    install_by_id() {
+        case "$1" in
+            1)
+                download_and_install_apk "Stremio Android TV (armeabi-v7a)" "stremio.apk" \
+                    "https://dl.strem.io/android/v1.10.4-androidTV/com.stremio.one-1.10.4-31048580-armeabi-v7a.apk" "$dl_dir"
+                ;;
+            2)
+                download_and_install_apk "SmartTube Stable (armeabi-v7a)" "smarttube.apk" \
+                    "https://github.com/yuliskov/SmartTube/releases/download/32.68s/SmartTube_stable_32.68_armeabi-v7a.apk" "$dl_dir"
+                ;;
+            3)
+                download_and_install_apk "Projectivy Launcher" "projectivy.apk" \
+                    "https://github.com/spocky/miproja1/releases/download/4.72/ProjectivyLauncher-4.72-c97-xda-release.apk" "$dl_dir"
+                ;;
+            4)
+                download_and_install_apk "Alder v1.1.0" "alder.apk" \
+                    "https://github.com/aradhyas8/Alder/releases/download/v1.1.0/Alder.apk" "$dl_dir"
+                ;;
+            5)
+                download_and_install_apk "Nuvio TV (armeabi-v7a)" "nuvio.apk" \
+                    "https://github.com/NuvioMedia/NuvioTV/releases/download/1.0.0/app-full-armeabi-v7a-release.apk" "$dl_dir"
+                ;;
+            6)
+                download_and_install_apk "BitChord TV (armeabi-v7a)" "bitchord.apk" \
+                    "https://github.com/kushagrasinghx/BitChord/releases/download/v1.8.1/BitChordTV-v1.8.1_armeabi-v7a.apk" "$dl_dir"
+                ;;
+        esac
     }
 
-    install_smarttube() {
-        echo -e "${CYAN}Downloading SmartTube Stable (armeabi-v7a)...${NC}"
-        curl -L -o "$DL_DIR/smarttube.apk" "https://github.com/yuliskov/SmartTube/releases/download/32.68s/SmartTube_stable_32.68_armeabi-v7a.apk"
-        adb -s "$TARGET" install -r "$DL_DIR/smarttube.apk"
-        echo -e "${GREEN}[✓] SmartTube installed successfully!${NC}"
-    }
-
-    install_projectivy() {
-        echo -e "${CYAN}Downloading Projectivy Launcher...${NC}"
-        curl -L -o "$DL_DIR/projectivy.apk" "https://github.com/spocky/miproja1/releases/download/4.72/ProjectivyLauncher-4.72-c97-xda-release.apk"
-        adb -s "$TARGET" install -r "$DL_DIR/projectivy.apk"
-        echo -e "${GREEN}[✓] Projectivy Launcher installed successfully!${NC}"
-    }
-
-    install_alder() {
-        echo -e "${CYAN}Downloading Alder v1.1.0...${NC}"
-        curl -L -o "$DL_DIR/alder.apk" "https://github.com/aradhyas8/Alder/releases/download/v1.1.0/Alder.apk"
-        adb -s "$TARGET" install -r "$DL_DIR/alder.apk"
-        echo -e "${GREEN}[✓] Alder installed successfully!${NC}"
-    }
-
-    install_nuvio() {
-        echo -e "${CYAN}Downloading Nuvio TV (armeabi-v7a)...${NC}"
-        curl -L -o "$DL_DIR/nuvio.apk" "https://github.com/NuvioMedia/NuvioTV/releases/download/1.0.0/app-full-armeabi-v7a-release.apk"
-        adb -s "$TARGET" install -r "$DL_DIR/nuvio.apk"
-        echo -e "${GREEN}[✓] Nuvio TV installed successfully!${NC}"
-    }
-
-    install_bitchord() {
-        echo -e "${CYAN}Downloading BitChord TV (armeabi-v7a)...${NC}"
-        curl -L -o "$DL_DIR/bitchord.apk" "https://github.com/kushagrasinghx/BitChord/releases/download/v1.8.1/BitChordTV-v1.8.1_armeabi-v7a.apk"
-        adb -s "$TARGET" install -r "$DL_DIR/bitchord.apk"
-        echo -e "${GREEN}[✓] BitChord TV installed successfully!${NC}"
-    }
-
-    case "$APP_CHOICE" in
-        1) install_stremio ;;
-        2) install_smarttube ;;
-        3) install_projectivy ;;
-        4) install_alder ;;
-        5) install_nuvio ;;
-        6) install_bitchord ;;
-        7)
-            install_stremio
-            install_smarttube
-            install_projectivy
-            install_alder
-            install_nuvio
-            install_bitchord
-            ;;
-        *) echo "Skipping app installation." ;;
-    esac
+    (
+        trap 'rm -rf "$dl_dir"' EXIT
+        case "$app_choice" in
+            1|2|3|4|5|6)
+                install_by_id "$app_choice"
+                ;;
+            7)
+                local id
+                for id in 1 2 3 4 5 6; do
+                    install_by_id "$id"
+                done
+                ;;
+            *)
+                echo "Skipping app installation."
+                ;;
+        esac
+    )
 }
 
 restore_all() {
     echo -e "\n${YELLOW}=== Full Factory Configuration Restore ===${NC}"
-    read -rp "Are you sure you want to revert all changes? [y/N]: " CONFIRM
-    if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
-        echo "Reverting Private DNS..."
-        adb -s "$TARGET" shell settings delete global private_dns_mode || true
-        adb -s "$TARGET" shell settings delete global private_dns_specifier || true
+    local confirm="n"
+    if [ "${AUTO_YES}" = "1" ]; then
+        confirm="y"
+    else
+        read -rp "Are you sure you want to revert all changes? [y/N]: " confirm
+    fi
 
-        echo "Reverting animation scales..."
-        adb -s "$TARGET" shell settings put global window_animation_scale 1.0
-        adb -s "$TARGET" shell settings put global transition_animation_scale 1.0
-        adb -s "$TARGET" shell settings delete global animator_duration_scale || adb -s "$TARGET" shell settings put global animator_duration_scale 1.0
-
-        echo "Re-enabling all debloated packages..."
-        ALL_PACKAGES=(
-            "com.jio.stbadservice"
-            "com.jio.bioscopecontentservice"
-            "com.jio.screensaver"
-            "com.jio.stbwidget"
-            "com.jio.systemstats"
-            "com.rjil.podlogservice"
-            "com.inn.nvengineer"
-            "com.rma.netpulsetv"
-        )
-        for pkg in "${ALL_PACKAGES[@]}"; do
-            echo -n "Enabling $pkg... "
-            adb -s "$TARGET" shell pm enable "$pkg" 2>&1 > /dev/null && echo -e "${GREEN}Done${NC}" || echo -e "${YELLOW}Skipped${NC}"
-        done
+    if [[ "$confirm" =~ ^[Yy]$ ]]; then
+        restore_device_defaults
         echo -e "${GREEN}[✓] Complete restore finished. STB is back to factory behavior.${NC}"
+    else
+        echo "Restore cancelled."
     fi
 }
 
-main_menu() {
-    clear
-    echo -e "${CYAN}================================================================${NC}"
-    echo -e "${CYAN}     Jio AirFiber STB (JMSC200A) Optimization & Debloat Tool     ${NC}"
-    echo -e "${CYAN}================================================================${NC}"
-    echo "1) Full Recommended Setup (Ads + Telemetry + AdGuard DNS + Speed)"
-    echo "2) Disable Home-Screen Ads Only"
-    echo "3) Disable Telemetry / Background Probes Only"
-    echo "4) Enable AdGuard Private DNS (Hotstar Ad Reduction)"
-    echo "5) Apply 2x Speed Animation Tweak"
-    echo "6) Install Curated TV Apps (Stremio, SmartTube, Projectivy, etc.)"
-    echo "7) Restore Everything to Factory Defaults"
-    echo "0) Exit"
-    echo -e "${CYAN}----------------------------------------------------------------${NC}"
-    read -rp "Select an option [0-7]: " OPTION
-
-    case "$OPTION" in
+run_action() {
+    local option="$1"
+    case "$option" in
         1)
             debloat_ads
             debloat_telemetry
@@ -234,14 +232,52 @@ main_menu() {
         6) install_apps ;;
         7) restore_all ;;
         0) exit 0 ;;
-        *) echo "Invalid option." ;;
+        *)
+            echo -e "${RED}Invalid option: ${option}${NC}" >&2
+            return 1
+            ;;
     esac
 }
 
-# Main Execution Flow
-check_adb
-connect_stb
-while true; do
-    main_menu
-    read -rp "Press Enter to return to main menu or Ctrl+C to exit..."
-done
+main_menu() {
+    if [ -t 1 ]; then
+        clear || true
+    fi
+    echo -e "${CYAN}================================================================${NC}"
+    echo -e "${CYAN}     Jio AirFiber STB (JMSC200A) Optimization & Debloat Tool     ${NC}"
+    echo -e "${CYAN}================================================================${NC}"
+    echo "1) Full Recommended Setup (Ads + Telemetry + AdGuard DNS + Speed)"
+    echo "2) Disable Home-Screen Ads Only"
+    echo "3) Disable Telemetry / Background Probes Only"
+    echo "4) Enable AdGuard Private DNS (Hotstar Ad Reduction)"
+    echo "5) Apply 2x Speed Animation Tweak"
+    echo "6) Install Curated TV Apps (Stremio, SmartTube, Projectivy, etc.)"
+    echo "7) Restore Everything to Factory Defaults"
+    echo "0) Exit"
+    echo -e "${CYAN}----------------------------------------------------------------${NC}"
+    local option
+    read -rp "Select an option [0-7]: " option
+    run_action "$option"
+}
+
+main() {
+    parse_args "$@"
+    if [ "${DRY_RUN}" != "1" ]; then
+        check_adb
+    fi
+    connect_stb
+
+    if [ -n "$CLI_ACTION" ]; then
+        run_action "$CLI_ACTION"
+        return 0
+    fi
+
+    while true; do
+        main_menu
+        read -rp "Press Enter to return to main menu or Ctrl+C to exit..."
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

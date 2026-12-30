@@ -1,40 +1,86 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-STB_IP="192.168.31.49"
-PORT="5555"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
-echo "=== Jio STB Full Emergency Restore Script ==="
-adb connect "$STB_IP:$PORT"
+CLI_IP=""
 
-# 1. Revert Private DNS to DHCP default
-echo "1. Reverting Private DNS to default (DHCP)..."
-adb shell settings delete global private_dns_mode || true
-adb shell settings delete global private_dns_specifier || true
+usage() {
+    cat <<'EOF'
+Usage: ./restore.sh [OPTIONS] [STB_IP]
 
-# 2. Re-enable all debloated packages
-echo "2. Re-enabling all debloated system packages..."
-PACKAGES=(
-    "com.jio.stbadservice"
-    "com.jio.bioscopecontentservice"
-    "com.jio.screensaver"
-    "com.jio.stbwidget"
-    "com.jio.systemstats"
-    "com.rjil.podlogservice"
-    "com.inn.nvengineer"
-    "com.rma.netpulsetv"
-)
+Revert Private DNS, animation scales, and disabled system packages on a Jio STB.
 
-for pkg in "${PACKAGES[@]}"; do
-    echo "Enabling $pkg..."
-    adb shell pm enable "$pkg" || true
-done
+Options:
+  -i, --ip <IP>      Jio STB IP address (default: 192.168.31.49)
+  -p, --port <PORT>  ADB TCP port (default: 5555)
+  -n, --dry-run      Print adb commands without executing them
+  -h, --help         Show this help message
+EOF
+}
 
-echo ""
-echo "Note: Sideloaded apps (Stremio, Alder, Nuvio, BitChord) can be removed anytime with:"
-echo "  adb uninstall com.stremio.one"
-echo "  adb uninstall dev.alder"
-echo "  adb uninstall com.nuvio.tv"
-echo "  adb uninstall com.music.bitchord.tv"
-echo ""
-echo "=== Restored to factory configuration ==="
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -i|--ip)
+                [ "$#" -ge 2 ] || { echo -e "${RED}[ERROR] Missing value for $1${NC}" >&2; exit 2; }
+                CLI_IP="$2"
+                shift 2
+                ;;
+            -p|--port)
+                [ "$#" -ge 2 ] || { echo -e "${RED}[ERROR] Missing value for $1${NC}" >&2; exit 2; }
+                PORT="$2"
+                shift 2
+                ;;
+            -n|--dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -*)
+                echo -e "${RED}[ERROR] Unknown argument: $1${NC}" >&2
+                usage >&2
+                exit 2
+                ;;
+            *)
+                if [ -n "$CLI_IP" ]; then
+                    echo -e "${RED}[ERROR] Unexpected argument: $1${NC}" >&2
+                    usage >&2
+                    exit 2
+                fi
+                CLI_IP="$1"
+                shift
+                ;;
+        esac
+    done
+}
+
+main() {
+    parse_args "$@"
+    local stb_ip="${CLI_IP:-${STB_IP:-$DEFAULT_IP}}"
+
+    echo "=== Jio STB Full Emergency Restore Script ==="
+    if [ "${DRY_RUN}" != "1" ]; then
+        check_adb
+    fi
+    connect_target "$stb_ip" "$PORT" 0
+    restore_device_defaults
+
+    echo ""
+    echo "Note: Sideloaded apps (Stremio, Alder, Nuvio, BitChord) can be removed anytime with:"
+    echo "  adb -s ${TARGET} uninstall com.stremio.one"
+    echo "  adb -s ${TARGET} uninstall dev.alder"
+    echo "  adb -s ${TARGET} uninstall com.nuvio.tv"
+    echo "  adb -s ${TARGET} uninstall com.music.bitchord.tv"
+    echo ""
+    echo "=== Restored to factory configuration ==="
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

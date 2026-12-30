@@ -75,8 +75,20 @@ Unlike risky bootloader exploits (e.g. TR-069 MITM proxies or hardware pin-short
 ```bash
 git clone https://github.com/Ayan645/Project-Unfiber.git
 cd Project-Unfiber
-chmod +x clean.sh
+chmod +x clean.sh restore.sh
 ./clean.sh
+```
+
+Non-interactive & preview options are also supported:
+```bash
+# Preview the full recommended setup without changing the STB
+./clean.sh --dry-run --ip 192.168.31.49 --action 1
+
+# Apply the recommended setup directly to a specific STB IP
+./clean.sh --ip 192.168.31.49 --action 1
+
+# Restore a specific STB IP (reverts DNS, animation scales, and disabled packages)
+./restore.sh 192.168.31.49
 ```
 
 ---
@@ -179,8 +191,23 @@ adb shell pm enable com.rma.netpulsetv
 
 Or simply run:
 ```bash
-./restore.sh
+./restore.sh [STB_IP]
+# Or preview with:
+./restore.sh --dry-run 192.168.31.49
 ```
+
+---
+
+## 🧪 Testing & CI
+
+Run the offline mock-ADB test suite and syntax checks locally without connecting a physical STB:
+
+```bash
+bash -n clean.sh restore.sh lib/common.sh tests/test_scripts.sh
+bash tests/test_scripts.sh
+```
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs `bash -n`, `shellcheck -x`, and `bash tests/test_scripts.sh` on every push and pull request.
 
 ---
 
