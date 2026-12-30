@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**", "fix/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bash syntax
+        run: bash -n clean.sh restore.sh lib/common.sh tests/test_scripts.sh
+
+      - name: Run ShellCheck
+        run: shellcheck -x clean.sh restore.sh lib/common.sh tests/test_scripts.sh
+
+      - name: Run mock-ADB script tests
+        run: bash tests/test_scripts.sh
